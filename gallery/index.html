@@ -10,8 +10,9 @@
     body { font-family: sans-serif; background: #111; color: white; }
     .grid { display: grid; grid-template-columns: repeat(auto-fill, 200px); gap: 15px; justify-content: center; }
     .card { background: #222; padding: 10px; border-radius: 8px; }
-    .card img { width: 100%; border-radius: 6px; cursor: pointer; display: block; }
-    .card button { margin: 8px 0 0; width: 100%; }
+    /* aspect-ratio reserves space before the image loads, so the page doesn't jump */
+    .card img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 6px; cursor: pointer; display: block; background: #333; }
+    .card .delete-btn { margin: 8px 0 0; width: 100%; }
 
     .card.is-unselected { background: #1a1a1a; }
     .card.is-unselected img { opacity: 0.35; filter: grayscale(1); }
@@ -20,11 +21,28 @@
 
     .gallery-controls {
       display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
-      gap: 0.75rem 1.25rem; margin-bottom: 1.25rem;
+      gap: 0.5rem 1rem; margin-bottom: 1rem;
     }
     .gallery-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
     .gallery-summary { color: #aaa; font-size: 0.95rem; }
     #status { color: #f88; min-height: 1.2em; margin-bottom: 0.75rem; }
+
+    /* tags panel */
+    .tags-panel { max-width: 900px; margin: 0 auto 1.25rem; padding: 0.75rem 1rem; background: #1b1b1b; border-radius: 10px; text-align: left; }
+    .tags-panel h2 { font-size: 1.1rem; margin: 0 0 0.5rem; }
+    .new-tag-form { display: flex; gap: 0.5rem; margin-bottom: 0.5rem; }
+    .new-tag-form input { flex: 1; max-width: 260px; padding: 0.45rem 0.6rem; border-radius: 4px; border: 1px solid #555; background: #111; color: #fff; font: inherit; }
+    .tag-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; padding: 0.35rem 0; border-top: 1px solid #2c2c2c; }
+    .tag-row .tag-name { font-weight: 600; min-width: 8rem; }
+    .tag-row .tag-count { color: #aaa; font-size: 0.85rem; margin-right: auto; }
+    .tag-row button { margin: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+    .tag-row .secondary { background: #444; }
+    .no-tags { color: #888; font-size: 0.9rem; }
+
+    /* tag buttons on each image */
+    .card-tags { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; margin-top: 8px; }
+    .tag-pill { margin: 0; padding: 2px 8px; font-size: 0.75rem; border-radius: 999px; background: transparent; border: 1px solid #555; color: #aaa; }
+    .tag-pill[aria-pressed="true"] { background: #007acc; border-color: #007acc; color: #fff; }
 
     .is-busy { opacity: 0.6; pointer-events: none; }
     [hidden] { display: none !important; }
@@ -41,8 +59,20 @@
 <div class="gallery-controls">
   <label><input type="checkbox" id="shuffleToggle"> Shuffle order on frame</label>
   <button id="reshuffleBtn" type="button" hidden>Reshuffle</button>
+  <button id="selectAllBtn" type="button">Select all</button>
+  <button id="unselectAllBtn" type="button">Unselect all</button>
   <span id="summary" class="gallery-summary"></span>
 </div>
+
+<section class="tags-panel">
+  <h2>Tags</h2>
+  <form id="newTagForm" class="new-tag-form">
+    <input id="newTagName" type="text" maxlength="30" placeholder="New tag name" aria-label="New tag name" />
+    <button type="submit">Add tag</button>
+  </form>
+  <div id="tagList"></div>
+</section>
+
 <div id="status" role="status"></div>
 
 <div class="grid" id="gallery"></div>
@@ -57,11 +87,26 @@ const BUCKET_URL = "https://chroma-img.s3.eu-north-1.amazonaws.com/";
 const container = document.getElementById("gallery");
 const shuffleToggle = document.getElementById("shuffleToggle");
 const reshuffleBtn = document.getElementById("reshuffleBtn");
+const selectAllBtn = document.getElementById("selectAllBtn");
+const unselectAllBtn = document.getElementById("unselectAllBtn");
 const summary = document.getElementById("summary");
 const statusText = document.getElementById("status");
+const newTagForm = document.getElementById("newTagForm");
+const newTagName = document.getElementById("newTagName");
+const tagList = document.getElementById("tagList");
+
+// Latest state from the Lambda: { shuffle, tags, images }
+let state = { shuffle: false, tags: [], images: [] };
+
+// One card per image, kept between redraws so thumbnails don't reload.
+const cards = new Map();
 
 function imageUrl(key) {
   return BUCKET_URL + key.split("/").map(encodeURIComponent).join("/");
+}
+
+function findImage(key) {
+  return state.images.find(img => img.key === key);
 }
 
 function setBusy(busy) {
@@ -69,16 +114,23 @@ function setBusy(busy) {
 }
 
 // Sends a request to the gallery Lambda and redraws with the state it returns.
+// Returns true if it worked.
 async function callApi(options = {}, failMessage = "Something went wrong.") {
   setBusy(true);
   statusText.textContent = "";
   try {
     const res = await authFetch(API, options);
-    if (!res.ok) throw new Error(`Gallery request failed (${res.status})`);
+    if (!res.ok) {
+      const { error } = await res.json().catch(() => ({}));
+      throw new Error(error || `Gallery request failed (${res.status})`);
+    }
     render(await res.json());
+    return true;
   } catch (err) {
     console.error(err);
-    statusText.textContent = err instanceof AuthError ? err.message : failMessage;
+    statusText.textContent =
+      err instanceof AuthError ? err.message : `${failMessage} ${err.message}`;
+    return false;
   } finally {
     setBusy(false);
   }
@@ -95,49 +147,168 @@ function postAction(body, failMessage) {
   );
 }
 
-function render(state) {
-  const images = state.images ?? [];
-  const selectedCount = images.filter(img => img.selected).length;
+// ----------------------------
+// Drawing
+// ----------------------------
+function render(newState) {
+  state = {
+    shuffle: Boolean(newState.shuffle),
+    tags: newState.tags ?? [],
+    images: (newState.images ?? []).map(img => ({ ...img, tags: img.tags ?? [] }))
+  };
 
+  const selectedCount = state.images.filter(img => img.selected).length;
   shuffleToggle.checked = state.shuffle;
   reshuffleBtn.hidden = !state.shuffle;
-  summary.textContent = `${selectedCount} of ${images.length} shown on frame`;
+  summary.textContent = `${selectedCount} of ${state.images.length} shown on frame`;
 
-  container.innerHTML = "";
+  renderTagList();
+  renderCards();
+}
 
-  images.forEach(({ key, selected }) => {
-    const card = document.createElement("div");
-    card.className = "card";
-    card.classList.toggle("is-unselected", !selected);
+function renderTagList() {
+  tagList.innerHTML = "";
 
-    const toggleSelected = () =>
+  if (state.tags.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "no-tags";
+    empty.textContent = "No tags yet. Add one above, then click its name under an image to tag it.";
+    tagList.appendChild(empty);
+    return;
+  }
+
+  for (const tag of state.tags) {
+    const tagged = state.images.filter(img => img.tags.includes(tag.id));
+    const onFrame = tagged.filter(img => img.selected).length;
+
+    const row = document.createElement("div");
+    row.className = "tag-row";
+
+    const name = document.createElement("span");
+    name.className = "tag-name";
+    name.textContent = tag.name;
+
+    const count = document.createElement("span");
+    count.className = "tag-count";
+    count.textContent = `${onFrame} of ${tagged.length} on frame`;
+
+    const button = (label, onClick, className = "") => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      if (className) b.className = className;
+      b.addEventListener("click", onClick);
+      return b;
+    };
+
+    row.append(
+      name,
+      count,
+      button("Select all", () =>
+        postAction({ action: "selectAll", selected: true, tagId: tag.id }, "Could not select.")
+      ),
+      button("Unselect all", () =>
+        postAction({ action: "selectAll", selected: false, tagId: tag.id }, "Could not unselect.")
+      ),
+      button("Rename", () => renameTag(tag), "secondary"),
+      button("Delete", () => deleteTag(tag), "secondary")
+    );
+    tagList.appendChild(row);
+  }
+}
+
+function createCard(key) {
+  const card = document.createElement("div");
+  card.className = "card";
+
+  const img = document.createElement("img");
+  img.src = imageUrl(key);
+  img.alt = key;
+  img.loading = "lazy";
+  img.addEventListener("click", () => toggleSelected(key));
+
+  const label = document.createElement("label");
+  label.className = "select-toggle";
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.addEventListener("change", () => toggleSelected(key));
+  const labelText = document.createElement("span");
+  label.append(checkbox, labelText);
+
+  const tagsBox = document.createElement("div");
+  tagsBox.className = "card-tags";
+
+  const deleteBtn = document.createElement("button");
+  deleteBtn.className = "delete-btn";
+  deleteBtn.textContent = "Delete";
+  deleteBtn.addEventListener("click", () => deleteImage(key));
+
+  card.append(img, label, tagsBox, deleteBtn);
+  return { card, img, checkbox, labelText, tagsBox };
+}
+
+function updateCard(parts, image) {
+  const { card, img, checkbox, labelText, tagsBox } = parts;
+
+  card.classList.toggle("is-unselected", !image.selected);
+  checkbox.checked = image.selected;
+  labelText.textContent = image.selected ? "On frame" : "Not on frame";
+  img.title = image.selected ? "Click to hide from frame" : "Click to show on frame";
+
+  tagsBox.innerHTML = "";
+  for (const tag of state.tags) {
+    const isTagged = image.tags.includes(tag.id);
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "tag-pill";
+    pill.textContent = tag.name;
+    pill.setAttribute("aria-pressed", String(isTagged));
+    pill.title = isTagged ? `Remove "${tag.name}" tag` : `Add "${tag.name}" tag`;
+    pill.addEventListener("click", () =>
       postAction(
-        { action: "select", key, selected: !selected },
-        "Could not update the image."
-      );
+        { action: "tagImage", key: image.key, tagId: tag.id, tagged: !isTagged },
+        "Could not change the tag."
+      )
+    );
+    tagsBox.appendChild(pill);
+  }
+}
 
-    const img = document.createElement("img");
-    img.src = imageUrl(key);
-    img.alt = key;
-    img.loading = "lazy";
-    img.title = selected ? "Click to hide from frame" : "Click to show on frame";
-    img.addEventListener("click", toggleSelected);
+function renderCards() {
+  const keys = new Set(state.images.map(img => img.key));
 
-    const label = document.createElement("label");
-    label.className = "select-toggle";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = selected;
-    checkbox.addEventListener("change", toggleSelected);
-    label.append(checkbox, selected ? "On frame" : "Not on frame");
+  // Remove cards for deleted images.
+  for (const [key, parts] of cards) {
+    if (!keys.has(key)) {
+      parts.card.remove();
+      cards.delete(key);
+    }
+  }
 
-    const deleteBtn = document.createElement("button");
-    deleteBtn.textContent = "Delete";
-    deleteBtn.addEventListener("click", () => deleteImage(key));
-
-    card.append(img, label, deleteBtn);
-    container.appendChild(card);
+  // Add new cards, update the rest, and keep them in upload order.
+  state.images.forEach((image, index) => {
+    let parts = cards.get(image.key);
+    if (!parts) {
+      parts = createCard(image.key);
+      cards.set(image.key, parts);
+    }
+    updateCard(parts, image);
+    if (container.children[index] !== parts.card) {
+      container.insertBefore(parts.card, container.children[index] ?? null);
+    }
   });
+}
+
+// ----------------------------
+// Actions
+// ----------------------------
+function toggleSelected(key) {
+  const image = findImage(key);
+  if (!image) return;
+  postAction(
+    { action: "select", key, selected: !image.selected },
+    "Could not update the image."
+  );
 }
 
 function deleteImage(key) {
@@ -151,6 +322,35 @@ function deleteImage(key) {
     "Delete failed."
   );
 }
+
+function renameTag(tag) {
+  const name = prompt("New name for this tag:", tag.name);
+  if (name === null || name.trim() === "" || name.trim() === tag.name) return;
+  postAction({ action: "renameTag", tagId: tag.id, name }, "Could not rename the tag.");
+}
+
+function deleteTag(tag) {
+  if (!confirm(`Delete the "${tag.name}" tag? The images themselves are kept.`)) return;
+  postAction({ action: "deleteTag", tagId: tag.id }, "Could not delete the tag.");
+}
+
+newTagForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = newTagName.value.trim();
+  if (!name) return;
+  if (await postAction({ action: "createTag", name }, "Could not add the tag.")) {
+    newTagName.value = "";
+  }
+});
+
+selectAllBtn.addEventListener("click", () =>
+  postAction({ action: "selectAll", selected: true }, "Could not select all.")
+);
+
+unselectAllBtn.addEventListener("click", () => {
+  if (!confirm("Unselect every image? The frame will have nothing to show until you select some again.")) return;
+  postAction({ action: "selectAll", selected: false }, "Could not unselect all.");
+});
 
 shuffleToggle.addEventListener("change", () =>
   postAction(

@@ -2,11 +2,13 @@
 //
 // Replaces both "gallery-admin" and "update-manifest". It runs in two ways:
 //   1. S3 trigger: a new file lands in uploads/ -> add it to the gallery.
-//   2. Function URL: the gallery page lists, selects, shuffles and deletes images.
+//   2. Function URL: the gallery page lists, selects, tags, shuffles and
+//      deletes images.
 //
 // Files in the bucket:
-//   gallery.json  - every image, newest first, with its selected flag and the
-//                   shuffle setting. The upload order here is never changed.
+//   gallery.json  - every image, newest first, with its selected flag and tags,
+//                   plus the tag list and the shuffle setting. The upload order
+//                   here is never changed.
 //   manifest.txt  - what the frame downloads. Rebuilt from gallery.json after
 //                   every change: selected images only, in upload order or shuffled.
 //
@@ -80,7 +82,8 @@ function shuffled(list) {
 // gallery.json looks like:
 // {
 //   "shuffle": false,
-//   "images": [{ "key": "uploads/abc.bmp", "selected": true, "uploadedAt": "..." }],
+//   "tags": [{ "id": "…", "name": "Holidays" }],
+//   "images": [{ "key": "uploads/abc.bmp", "selected": true, "uploadedAt": "...", "tags": ["…"] }],
 //   "shuffleOrder": ["uploads/abc.bmp", ...]   // only used while shuffle is on
 // }
 
@@ -108,6 +111,10 @@ async function loadState() {
       ...state.images
     ];
   }
+
+  // Galleries saved before tags existed have none.
+  state.tags ??= [];
+  for (const img of state.images) img.tags ??= [];
 
   return { state, etag: galleryObj?.etag ?? null };
 }
@@ -205,6 +212,27 @@ function findImage(state, key) {
   return img;
 }
 
+function findTag(state, tagId) {
+  const tag = state.tags.find(t => t.id === tagId);
+  if (!tag) throw new HttpError(404, "Tag not found");
+  return tag;
+}
+
+const MAX_TAG_NAME_LENGTH = 30;
+
+// Trims the name and checks it's not empty, too long or already used.
+function cleanTagName(state, name, ignoreTagId = null) {
+  const clean = typeof name === "string" ? name.trim().replace(/\s+/g, " ") : "";
+  if (!clean || clean.length > MAX_TAG_NAME_LENGTH) {
+    throw new HttpError(400, `Tag names must be 1–${MAX_TAG_NAME_LENGTH} characters`);
+  }
+  const taken = state.tags.some(
+    t => t.id !== ignoreTagId && t.name.toLowerCase() === clean.toLowerCase()
+  );
+  if (taken) throw new HttpError(409, "There's already a tag with that name");
+  return clean;
+}
+
 // ----------------------------
 // S3 trigger: new uploads
 // ----------------------------
@@ -219,7 +247,7 @@ async function handleUploads(event) {
     const now = new Date().toISOString();
     for (const key of keys) {
       if (state.images.some(img => img.key === key)) continue;
-      state.images.unshift({ key, selected: true, uploadedAt: now });
+      state.images.unshift({ key, selected: true, uploadedAt: now, tags: [] });
     }
   });
 
@@ -264,7 +292,7 @@ function parseBody(event) {
 
 // What the gallery page gets back.
 function publicState(state) {
-  return { shuffle: state.shuffle, images: state.images };
+  return { shuffle: state.shuffle, tags: state.tags, images: state.images };
 }
 
 async function handleHttp(event) {
@@ -283,14 +311,51 @@ async function handleHttp(event) {
     const body = parseBody(event);
 
     // { action: "select", key, selected }
+    // { action: "selectAll", selected, tagId? }  - every image, or every image with the tag
     // { action: "shuffle", enabled }
     // { action: "reshuffle" }
+    // { action: "createTag", name }
+    // { action: "renameTag", tagId, name }
+    // { action: "deleteTag", tagId }
+    // { action: "tagImage", key, tagId, tagged }
     if (method === "POST") {
       const state = await updateState(s => {
         switch (body.action) {
           case "select":
             findImage(s, body.key).selected = Boolean(body.selected);
             break;
+          case "selectAll": {
+            const tagId = body.tagId ?? null;
+            if (tagId !== null) findTag(s, tagId);
+            for (const img of s.images) {
+              if (tagId === null || img.tags.includes(tagId)) {
+                img.selected = Boolean(body.selected);
+              }
+            }
+            break;
+          }
+          case "createTag":
+            s.tags.push({ id: crypto.randomUUID(), name: cleanTagName(s, body.name) });
+            break;
+          case "renameTag": {
+            const tag = findTag(s, body.tagId);
+            tag.name = cleanTagName(s, body.name, tag.id);
+            break;
+          }
+          case "deleteTag":
+            findTag(s, body.tagId);
+            s.tags = s.tags.filter(t => t.id !== body.tagId);
+            for (const img of s.images) {
+              img.tags = img.tags.filter(id => id !== body.tagId);
+            }
+            break;
+          case "tagImage": {
+            const img = findImage(s, body.key);
+            findTag(s, body.tagId);
+            img.tags = img.tags.filter(id => id !== body.tagId);
+            if (body.tagged) img.tags.push(body.tagId);
+            break;
+          }
           case "shuffle":
             if (body.enabled && !s.shuffle) {
               s.shuffleOrder = shuffled(s.images.map(img => img.key));
