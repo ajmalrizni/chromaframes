@@ -1,15 +1,33 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ChromaFrames Gallery</title>
   <link rel="stylesheet" href="../style.css" />
   <style>
     /* page-specific overrides and gallery layout */
     body { font-family: sans-serif; background: #111; color: white; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fill, 200px); gap: 15px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, 200px); gap: 15px; justify-content: center; }
     .card { background: #222; padding: 10px; border-radius: 8px; }
-    img { width: 100%; border-radius: 6px; }
-    button { margin-top: 8px; width: 100%; }
+    .card img { width: 100%; border-radius: 6px; cursor: pointer; display: block; }
+    .card button { margin: 8px 0 0; width: 100%; }
+
+    .card.is-unselected { background: #1a1a1a; }
+    .card.is-unselected img { opacity: 0.35; filter: grayscale(1); }
+
+    .select-toggle { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; cursor: pointer; }
+
+    .gallery-controls {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+      gap: 0.75rem 1.25rem; margin-bottom: 1.25rem;
+    }
+    .gallery-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .gallery-summary { color: #aaa; font-size: 0.95rem; }
+    #status { color: #f88; min-height: 1.2em; margin-bottom: 0.75rem; }
+
+    .is-busy { opacity: 0.6; pointer-events: none; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -19,46 +37,133 @@
 </header>
 
 <h1>Gallery</h1>
+
+<div class="gallery-controls">
+  <label><input type="checkbox" id="shuffleToggle"> Shuffle order on frame</label>
+  <button id="reshuffleBtn" type="button" hidden>Reshuffle</button>
+  <span id="summary" class="gallery-summary"></span>
+</div>
+<div id="status" role="status"></div>
+
 <div class="grid" id="gallery"></div>
 
-<script>
-const API = "https://uz4bkybj2tg7g6ezr5jrfo75fq0ifqkm.lambda-url.eu-west-2.on.aws/";
+<script type="module">
+import { authFetch, AuthError } from "../auth.js";
+
+// chroma-gallery Lambda Function URL (eu-north-1).
+const API = "https://sz7bsln6eqt6qtb2elr6oxtsvi0usktm.lambda-url.eu-north-1.on.aws/";
 const BUCKET_URL = "https://chroma-img.s3.eu-north-1.amazonaws.com/";
 
-async function loadGallery() {
-  const res = await fetch(API);
-  const text = await res.text();
-  const files = text.split("\n").filter(Boolean);
+const container = document.getElementById("gallery");
+const shuffleToggle = document.getElementById("shuffleToggle");
+const reshuffleBtn = document.getElementById("reshuffleBtn");
+const summary = document.getElementById("summary");
+const statusText = document.getElementById("status");
 
-  const container = document.getElementById("gallery");
+function imageUrl(key) {
+  return BUCKET_URL + key.split("/").map(encodeURIComponent).join("/");
+}
+
+function setBusy(busy) {
+  document.body.classList.toggle("is-busy", busy);
+}
+
+// Sends a request to the gallery Lambda and redraws with the state it returns.
+async function callApi(options = {}, failMessage = "Something went wrong.") {
+  setBusy(true);
+  statusText.textContent = "";
+  try {
+    const res = await authFetch(API, options);
+    if (!res.ok) throw new Error(`Gallery request failed (${res.status})`);
+    render(await res.json());
+  } catch (err) {
+    console.error(err);
+    statusText.textContent = err instanceof AuthError ? err.message : failMessage;
+  } finally {
+    setBusy(false);
+  }
+}
+
+function postAction(body, failMessage) {
+  return callApi(
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    },
+    failMessage
+  );
+}
+
+function render(state) {
+  const images = state.images ?? [];
+  const selectedCount = images.filter(img => img.selected).length;
+
+  shuffleToggle.checked = state.shuffle;
+  reshuffleBtn.hidden = !state.shuffle;
+  summary.textContent = `${selectedCount} of ${images.length} shown on frame`;
+
   container.innerHTML = "";
 
-  files.forEach(file => {
+  images.forEach(({ key, selected }) => {
     const card = document.createElement("div");
     card.className = "card";
+    card.classList.toggle("is-unselected", !selected);
 
-    card.innerHTML = `
-      <img src="${BUCKET_URL}${file}" />
-      <button onclick="deleteImage('${file}')">Delete</button>
-    `;
+    const toggleSelected = () =>
+      postAction(
+        { action: "select", key, selected: !selected },
+        "Could not update the image."
+      );
 
+    const img = document.createElement("img");
+    img.src = imageUrl(key);
+    img.alt = key;
+    img.loading = "lazy";
+    img.title = selected ? "Click to hide from frame" : "Click to show on frame";
+    img.addEventListener("click", toggleSelected);
+
+    const label = document.createElement("label");
+    label.className = "select-toggle";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = selected;
+    checkbox.addEventListener("change", toggleSelected);
+    label.append(checkbox, selected ? "On frame" : "Not on frame");
+
+    const deleteBtn = document.createElement("button");
+    deleteBtn.textContent = "Delete";
+    deleteBtn.addEventListener("click", () => deleteImage(key));
+
+    card.append(img, label, deleteBtn);
     container.appendChild(card);
   });
 }
 
-async function deleteImage(filename) {
-  if (!confirm("Delete this image?")) return;
-
-  await fetch(API, {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ filename })
-  });
-
-  loadGallery();
+function deleteImage(key) {
+  if (!confirm("Delete this image permanently?")) return;
+  callApi(
+    {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: key })
+    },
+    "Delete failed."
+  );
 }
 
-loadGallery();
+shuffleToggle.addEventListener("change", () =>
+  postAction(
+    { action: "shuffle", enabled: shuffleToggle.checked },
+    "Could not change shuffle."
+  )
+);
+
+reshuffleBtn.addEventListener("click", () =>
+  postAction({ action: "reshuffle" }, "Could not reshuffle.")
+);
+
+callApi({}, "Could not load the gallery.");
 </script>
 
 </body>

@@ -7,6 +7,8 @@ import {
   aitjcizeSpectra6Palette,
 } from "https://cdn.jsdelivr.net/npm/epdoptimize/+esm";
 
+import { authFetch, AuthError } from "./auth.js";
+
 const fileInput = document.getElementById("fileInput");
 const imageToCrop = document.getElementById("imageToCrop");
 const outputCanvas = document.getElementById("outputCanvas");
@@ -397,8 +399,13 @@ uploadBtn.addEventListener("click", async () => {
     const UPLOAD_ENDPOINT =
       "https://dakkqppdipyhvam5k7hzyowupi0huiow.lambda-url.eu-north-1.on.aws/";
 
-    const res = await fetch(UPLOAD_ENDPOINT);
+    const res = await authFetch(UPLOAD_ENDPOINT);
+    if (!res.ok) {
+      throw new Error(`Upload URL request failed (${res.status})`);
+    }
     const { uploadUrl } = await res.json();
+
+    // Presigned S3 URL: plain fetch, no passphrase header.
 
     const put = await fetch(uploadUrl, {
       method: "PUT",
@@ -414,7 +421,7 @@ uploadBtn.addEventListener("click", async () => {
 
   } catch (err) {
     console.error(err);
-    alert("Upload failed");
+    alert(err instanceof AuthError ? err.message : "Upload failed");
   } finally {
     uploadBtn.disabled = false;
     uploadBtn.textContent = "Upload To Frame";

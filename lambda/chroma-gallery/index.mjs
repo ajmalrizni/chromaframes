@@ -1,0 +1,341 @@
+// chroma-gallery Lambda (eu-north-1)
+//
+// Replaces both "gallery-admin" and "update-manifest". It runs in two ways:
+//   1. S3 trigger: a new file lands in uploads/ -> add it to the gallery.
+//   2. Function URL: the gallery page lists, selects, shuffles and deletes images.
+//
+// Files in the bucket:
+//   gallery.json  - every image, newest first, with its selected flag and the
+//                   shuffle setting. The upload order here is never changed.
+//   manifest.txt  - what the frame downloads. Rebuilt from gallery.json after
+//                   every change: selected images only, in upload order or shuffled.
+//
+// The first time it runs, gallery.json is created from the existing
+// manifest.txt, with every image selected.
+
+import {
+  S3Client,
+  GetObjectCommand,
+  PutObjectCommand,
+  DeleteObjectCommand
+} from "@aws-sdk/client-s3";
+import crypto from "crypto";
+
+const s3 = new S3Client({ region: "eu-north-1" });
+const BUCKET = "chroma-img";
+const MANIFEST_KEY = "manifest.txt";
+const GALLERY_KEY = "gallery.json";
+const UPLOAD_PREFIX = "uploads/";
+const MAX_ATTEMPTS = 5;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ----------------------------
+// S3 helpers
+// ----------------------------
+
+// Returns { text, etag }, or null if the object doesn't exist.
+// (Without s3:ListBucket permission, S3 reports a missing object as 403.)
+async function readObject(key) {
+  try {
+    const res = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+    return { text: await res.Body.transformToString("utf-8"), etag: res.ETag };
+  } catch (err) {
+    const status = err.$metadata?.httpStatusCode;
+    if (err.name === "NoSuchKey" || status === 404 || status === 403) return null;
+    throw err;
+  }
+}
+
+// True when a conditional write failed because someone else wrote first.
+function isWriteConflict(err) {
+  const status = err.$metadata?.httpStatusCode;
+  return status === 412 || status === 409;
+}
+
+function parseManifest(text) {
+  return (text || "")
+    .split("\n")
+    .map(line => line.trim())
+    .filter(Boolean);
+}
+
+function shuffled(list) {
+  const result = [...list];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+// ----------------------------
+// Gallery state
+// ----------------------------
+// gallery.json looks like:
+// {
+//   "shuffle": false,
+//   "images": [{ "key": "uploads/abc.bmp", "selected": true, "uploadedAt": "..." }],
+//   "shuffleOrder": ["uploads/abc.bmp", ...]   // only used while shuffle is on
+// }
+
+async function loadState() {
+  const [galleryObj, manifestObj] = await Promise.all([
+    readObject(GALLERY_KEY),
+    readObject(MANIFEST_KEY)
+  ]);
+
+  const state = galleryObj
+    ? JSON.parse(galleryObj.text)
+    : { shuffle: false, images: [], shuffleOrder: [] };
+  state.shuffle = Boolean(state.shuffle);
+  state.images ??= [];
+  state.shuffleOrder ??= [];
+
+  // Anything in manifest.txt that gallery.json doesn't know about is added as a
+  // selected image at the top. On the first run this imports the whole existing
+  // manifest in its current (newest first) order.
+  const known = new Set(state.images.map(img => img.key));
+  const missing = parseManifest(manifestObj?.text).filter(key => !known.has(key));
+  if (missing.length > 0) {
+    state.images = [
+      ...missing.map(key => ({ key, selected: true, uploadedAt: null })),
+      ...state.images
+    ];
+  }
+
+  return { state, etag: galleryObj?.etag ?? null };
+}
+
+// Keeps shuffleOrder in step with images. New images go in at a random spot.
+function normalize(state) {
+  if (!state.shuffle) {
+    state.shuffleOrder = [];
+    return;
+  }
+
+  const keys = new Set(state.images.map(img => img.key));
+  const order = [...new Set(state.shuffleOrder)].filter(key => keys.has(key));
+  const placed = new Set(order);
+
+  for (const img of state.images) {
+    if (!placed.has(img.key)) {
+      order.splice(crypto.randomInt(order.length + 1), 0, img.key);
+    }
+  }
+  state.shuffleOrder = order;
+}
+
+function buildManifest(state) {
+  const selected = new Set(
+    state.images.filter(img => img.selected).map(img => img.key)
+  );
+  const order = state.shuffle
+    ? state.shuffleOrder
+    : state.images.map(img => img.key);
+  return order.filter(key => selected.has(key)).join("\n");
+}
+
+// Writes gallery.json, but only if nobody else changed it since we read it.
+// Returns the new ETag.
+async function saveGallery(state, etag) {
+  normalize(state);
+  const res = await s3.send(
+    new PutObjectCommand({
+      Bucket: BUCKET,
+      Key: GALLERY_KEY,
+      Body: JSON.stringify(state, null, 2),
+      ContentType: "application/json",
+      ...(etag ? { IfMatch: etag } : { IfNoneMatch: "*" })
+    })
+  );
+  return res.ETag;
+}
+
+// Writes manifest.txt from the given state. If gallery.json changed again in
+// the meantime, rewrites it from the newer version so the frame never ends up
+// with an out-of-date list.
+async function writeManifest(state, etag) {
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: BUCKET,
+        Key: MANIFEST_KEY,
+        Body: buildManifest(state),
+        ContentType: "text/plain"
+      })
+    );
+
+    const latest = await readObject(GALLERY_KEY);
+    if (!latest || latest.etag === etag) return;
+    state = JSON.parse(latest.text);
+    etag = latest.etag;
+  }
+}
+
+// Load, apply a change, save. If something else saved in between (for
+// example several uploads at once), start again from the latest version.
+async function updateState(change) {
+  for (let attempt = 1; ; attempt++) {
+    const { state, etag } = await loadState();
+    change(state);
+
+    let newEtag;
+    try {
+      newEtag = await saveGallery(state, etag);
+    } catch (err) {
+      if (!isWriteConflict(err) || attempt >= MAX_ATTEMPTS) throw err;
+      console.log(`Gallery changed while saving, retrying (attempt ${attempt})`);
+      continue;
+    }
+
+    await writeManifest(state, newEtag);
+    return state;
+  }
+}
+
+function findImage(state, key) {
+  const img = state.images.find(i => i.key === key);
+  if (!img) throw new HttpError(404, "Image not found");
+  return img;
+}
+
+// ----------------------------
+// S3 trigger: new uploads
+// ----------------------------
+async function handleUploads(event) {
+  const keys = (event.Records ?? [])
+    .map(record => decodeURIComponent(record.s3.object.key.replace(/\+/g, " ")))
+    .filter(key => key.startsWith(UPLOAD_PREFIX));
+
+  if (keys.length === 0) return;
+
+  await updateState(state => {
+    const now = new Date().toISOString();
+    for (const key of keys) {
+      if (state.images.some(img => img.key === key)) continue;
+      state.images.unshift({ key, selected: true, uploadedAt: now });
+    }
+  });
+
+  console.log("Added to gallery:", keys);
+}
+
+// ----------------------------
+// Function URL: gallery page
+// ----------------------------
+
+// Passphrase check. Off until the CHROMA_PASSPHRASE environment variable is
+// set on this Lambda.
+// TODO: set CHROMA_PASSPHRASE, then turn PASSPHRASE_ENABLED on in auth.js.
+function isAuthorized(event) {
+  const expected = process.env.CHROMA_PASSPHRASE;
+  if (!expected) return true;
+
+  const given = Buffer.from(event.headers?.["x-chroma-key"] ?? "");
+  const wanted = Buffer.from(expected);
+  return given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
+}
+
+function jsonResponse(statusCode, body) {
+  return {
+    statusCode,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  };
+}
+
+function parseBody(event) {
+  if (!event.body) return {};
+  const raw = event.isBase64Encoded
+    ? Buffer.from(event.body, "base64").toString("utf-8")
+    : event.body;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "Body must be JSON");
+  }
+}
+
+// What the gallery page gets back.
+function publicState(state) {
+  return { shuffle: state.shuffle, images: state.images };
+}
+
+async function handleHttp(event) {
+  const method = event.requestContext?.http?.method;
+
+  if (method === "OPTIONS") return { statusCode: 200, body: "" };
+  if (!isAuthorized(event)) return jsonResponse(401, { error: "Unauthorized" });
+
+  try {
+    // List every image, selected or not.
+    if (method === "GET") {
+      const { state } = await loadState();
+      return jsonResponse(200, publicState(state));
+    }
+
+    const body = parseBody(event);
+
+    // { action: "select", key, selected }
+    // { action: "shuffle", enabled }
+    // { action: "reshuffle" }
+    if (method === "POST") {
+      const state = await updateState(s => {
+        switch (body.action) {
+          case "select":
+            findImage(s, body.key).selected = Boolean(body.selected);
+            break;
+          case "shuffle":
+            if (body.enabled && !s.shuffle) {
+              s.shuffleOrder = shuffled(s.images.map(img => img.key));
+            }
+            s.shuffle = Boolean(body.enabled);
+            break;
+          case "reshuffle":
+            if (!s.shuffle) throw new HttpError(400, "Shuffle is off");
+            s.shuffleOrder = shuffled(s.images.map(img => img.key));
+            break;
+          default:
+            throw new HttpError(400, "Unknown action");
+        }
+      });
+      return jsonResponse(200, publicState(state));
+    }
+
+    // { filename } - removes the image from the gallery and the bucket.
+    if (method === "DELETE") {
+      const key = body.filename ?? body.key;
+      if (typeof key !== "string" || !key.startsWith(UPLOAD_PREFIX)) {
+        throw new HttpError(400, "Only uploaded images can be deleted");
+      }
+
+      const state = await updateState(s => {
+        findImage(s, key);
+        s.images = s.images.filter(img => img.key !== key);
+      });
+
+      // Delete the file only after it's gone from both lists.
+      await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+      return jsonResponse(200, publicState(state));
+    }
+
+    return jsonResponse(405, { error: "Method Not Allowed" });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      return jsonResponse(err.status, { error: err.message });
+    }
+    console.error(err);
+    return jsonResponse(500, { error: "Server error" });
+  }
+}
+
+export const handler = async (event) => {
+  if (event.Records) return handleUploads(event);
+  return handleHttp(event);
+};
