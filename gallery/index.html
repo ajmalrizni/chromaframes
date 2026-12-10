@@ -15,7 +15,15 @@
     .card .delete-btn { margin: 8px 0 0; width: 100%; }
 
     .card.is-unselected { background: #1a1a1a; }
-    .card.is-unselected img { opacity: 0.35; filter: grayscale(1); }
+    .card.is-unselected img { filter: grayscale(0.5); }
+
+    /* view filters */
+    .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.4rem 0.75rem; margin-bottom: 1rem; }
+    .filter-bar select { padding: 0.35rem 0.5rem; border-radius: 4px; border: 1px solid #555; background: #111; color: #fff; font: inherit; }
+    .filter-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .filter-bar .tag-pill { font-size: 0.85rem; padding: 3px 10px; }
+    .filter-bar .link-btn { margin: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; background: #444; }
+    .empty-filter { text-align: center; color: #888; }
 
     .select-toggle { display: flex; align-items: center; justify-content: center; gap: 6px; margin-top: 8px; cursor: pointer; }
 
@@ -73,9 +81,23 @@
   <div id="tagList"></div>
 </section>
 
+<div class="filter-bar">
+  <label for="selectionFilter">Show:</label>
+  <select id="selectionFilter">
+    <option value="all">All images</option>
+    <option value="selected">On frame only</option>
+    <option value="unselected">Not on frame only</option>
+  </select>
+  <span id="tagFilterLabel">with any of these tags:</span>
+  <div id="tagFilters" class="filter-tags"></div>
+  <button id="clearFiltersBtn" class="link-btn" type="button" hidden>Clear filters</button>
+  <span id="filterSummary" class="gallery-summary"></span>
+</div>
+
 <div id="status" role="status"></div>
 
 <div class="grid" id="gallery"></div>
+<p id="emptyFilter" class="empty-filter" hidden>No images match these filters.</p>
 
 <script type="module">
 import { authFetch, AuthError } from "../auth.js";
@@ -94,6 +116,16 @@ const statusText = document.getElementById("status");
 const newTagForm = document.getElementById("newTagForm");
 const newTagName = document.getElementById("newTagName");
 const tagList = document.getElementById("tagList");
+const selectionFilter = document.getElementById("selectionFilter");
+const tagFilterLabel = document.getElementById("tagFilterLabel");
+const tagFilters = document.getElementById("tagFilters");
+const clearFiltersBtn = document.getElementById("clearFiltersBtn");
+const filterSummary = document.getElementById("filterSummary");
+const emptyFilter = document.getElementById("emptyFilter");
+
+// View filters only change what this page shows; they never touch the frame.
+// The tag filter shows images that have at least one of the chosen tags.
+const filters = { selection: "all", tagIds: new Set() };
 
 // Latest state from the Lambda: { shuffle, tags, images }
 let state = { shuffle: false, tags: [], images: [] };
@@ -162,8 +194,56 @@ function render(newState) {
   reshuffleBtn.hidden = !state.shuffle;
   summary.textContent = `${selectedCount} of ${state.images.length} shown on frame`;
 
+  // Forget filters for tags that have been deleted.
+  const tagIds = new Set(state.tags.map(tag => tag.id));
+  for (const id of filters.tagIds) if (!tagIds.has(id)) filters.tagIds.delete(id);
+
   renderTagList();
+  renderTagFilters();
   renderCards();
+}
+
+function matchesFilters(image) {
+  if (filters.selection === "selected" && !image.selected) return false;
+  if (filters.selection === "unselected" && image.selected) return false;
+  if (filters.tagIds.size > 0 && !image.tags.some(id => filters.tagIds.has(id))) return false;
+  return true;
+}
+
+function renderTagFilters() {
+  tagFilters.innerHTML = "";
+  tagFilterLabel.hidden = state.tags.length === 0;
+  for (const tag of state.tags) {
+    const active = filters.tagIds.has(tag.id);
+    const pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "tag-pill";
+    pill.textContent = tag.name;
+    pill.setAttribute("aria-pressed", String(active));
+    pill.addEventListener("click", () => {
+      if (active) filters.tagIds.delete(tag.id);
+      else filters.tagIds.add(tag.id);
+      renderTagFilters();
+      applyFilters();
+    });
+    tagFilters.appendChild(pill);
+  }
+}
+
+// Shows or hides cards to match the filters, without asking the server again.
+function applyFilters() {
+  let shown = 0;
+  for (const image of state.images) {
+    const parts = cards.get(image.key);
+    if (!parts) continue;
+    const visible = matchesFilters(image);
+    parts.card.hidden = !visible;
+    if (visible) shown++;
+  }
+  const filtering = filters.selection !== "all" || filters.tagIds.size > 0;
+  clearFiltersBtn.hidden = !filtering;
+  filterSummary.textContent = filtering ? `Showing ${shown} of ${state.images.length}` : "";
+  emptyFilter.hidden = !(filtering && shown === 0 && state.images.length > 0);
 }
 
 function renderTagList() {
@@ -297,6 +377,8 @@ function renderCards() {
       container.insertBefore(parts.card, container.children[index] ?? null);
     }
   });
+
+  applyFilters();
 }
 
 // ----------------------------
@@ -362,6 +444,19 @@ shuffleToggle.addEventListener("change", () =>
 reshuffleBtn.addEventListener("click", () =>
   postAction({ action: "reshuffle" }, "Could not reshuffle.")
 );
+
+selectionFilter.addEventListener("change", () => {
+  filters.selection = selectionFilter.value;
+  applyFilters();
+});
+
+clearFiltersBtn.addEventListener("click", () => {
+  filters.selection = "all";
+  filters.tagIds.clear();
+  selectionFilter.value = "all";
+  renderTagFilters();
+  applyFilters();
+});
 
 callApi({}, "Could not load the gallery.");
 </script>
