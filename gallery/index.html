@@ -15,7 +15,10 @@
     .card .delete-btn { margin: 8px 0 0; width: 100%; }
 
     .card.is-unselected { background: #1a1a1a; }
+    .card img { transition: filter 0.15s; }
     .card.is-unselected img { filter: grayscale(0.5); }
+    /* show unselected images in full colour while hovered */
+    .card.is-unselected img:hover { filter: none; }
 
     /* view filters */
     .filter-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0.4rem 0.75rem; margin-bottom: 1rem; }
@@ -32,6 +35,7 @@
       gap: 0.5rem 1rem; margin-bottom: 1rem;
     }
     .gallery-controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+    .gallery-controls select { padding: 0.35rem 0.5rem; border-radius: 4px; border: 1px solid #555; background: #111; color: #fff; font: inherit; }
     .gallery-summary { color: #aaa; font-size: 0.95rem; }
     #status { color: #f88; min-height: 1.2em; margin-bottom: 0.75rem; }
 
@@ -45,6 +49,8 @@
     .tag-row .tag-count { color: #aaa; font-size: 0.85rem; margin-right: auto; }
     .tag-row button { margin: 0; padding: 0.3rem 0.7rem; font-size: 0.85rem; }
     .tag-row .secondary { background: #444; }
+    .tag-row .move-btn { padding: 0.3rem 0.5rem; background: #333; }
+    .tag-row .move-btn:disabled { opacity: 0.3; cursor: default; }
     .no-tags { color: #888; font-size: 0.9rem; }
 
     /* tag buttons on each image */
@@ -65,7 +71,12 @@
 <h1>Gallery</h1>
 
 <div class="gallery-controls">
-  <label><input type="checkbox" id="shuffleToggle"> Shuffle order on frame</label>
+  <label for="orderSelect">Frame order:</label>
+  <select id="orderSelect">
+    <option value="upload">Newest first</option>
+    <option value="shuffle">Shuffled</option>
+    <option value="tags">Grouped by tag</option>
+  </select>
   <button id="reshuffleBtn" type="button" hidden>Reshuffle</button>
   <button id="selectAllBtn" type="button">Select all</button>
   <button id="unselectAllBtn" type="button">Unselect all</button>
@@ -107,7 +118,7 @@ const API = "https://sz7bsln6eqt6qtb2elr6oxtsvi0usktm.lambda-url.eu-north-1.on.a
 const BUCKET_URL = "https://chroma-img.s3.eu-north-1.amazonaws.com/";
 
 const container = document.getElementById("gallery");
-const shuffleToggle = document.getElementById("shuffleToggle");
+const orderSelect = document.getElementById("orderSelect");
 const reshuffleBtn = document.getElementById("reshuffleBtn");
 const selectAllBtn = document.getElementById("selectAllBtn");
 const unselectAllBtn = document.getElementById("unselectAllBtn");
@@ -127,8 +138,8 @@ const emptyFilter = document.getElementById("emptyFilter");
 // The tag filter shows images that have at least one of the chosen tags.
 const filters = { selection: "all", tagIds: new Set() };
 
-// Latest state from the Lambda: { shuffle, tags, images }
-let state = { shuffle: false, tags: [], images: [] };
+// Latest state from the Lambda: { order, tags, images, tagOrder }
+let state = { order: "upload", tags: [], images: [], tagOrder: [] };
 
 // One card per image, kept between redraws so thumbnails don't reload.
 const cards = new Map();
@@ -184,14 +195,15 @@ function postAction(body, failMessage) {
 // ----------------------------
 function render(newState) {
   state = {
-    shuffle: Boolean(newState.shuffle),
+    order: newState.order ?? (newState.shuffle ? "shuffle" : "upload"),
     tags: newState.tags ?? [],
-    images: (newState.images ?? []).map(img => ({ ...img, tags: img.tags ?? [] }))
+    images: (newState.images ?? []).map(img => ({ ...img, tags: img.tags ?? [] })),
+    tagOrder: newState.tagOrder ?? []
   };
 
   const selectedCount = state.images.filter(img => img.selected).length;
-  shuffleToggle.checked = state.shuffle;
-  reshuffleBtn.hidden = !state.shuffle;
+  orderSelect.value = state.order;
+  reshuffleBtn.hidden = state.order !== "shuffle";
   summary.textContent = `${selectedCount} of ${state.images.length} shown on frame`;
 
   // Forget filters for tags that have been deleted.
@@ -257,7 +269,7 @@ function renderTagList() {
     return;
   }
 
-  for (const tag of state.tags) {
+  state.tags.forEach((tag, index) => {
     const tagged = state.images.filter(img => img.tags.includes(tag.id));
     const onFrame = tagged.filter(img => img.selected).length;
 
@@ -281,7 +293,20 @@ function renderTagList() {
       return b;
     };
 
+    const moveTag = (offset) =>
+      postAction({ action: "moveTag", tagId: tag.id, offset }, "Could not move the tag.");
+    const up = button("▲", () => moveTag(-1), "move-btn");
+    up.title = "Move up";
+    up.setAttribute("aria-label", `Move ${tag.name} up`);
+    up.disabled = index === 0;
+    const down = button("▼", () => moveTag(1), "move-btn");
+    down.title = "Move down";
+    down.setAttribute("aria-label", `Move ${tag.name} down`);
+    down.disabled = index === state.tags.length - 1;
+
     row.append(
+      up,
+      down,
       name,
       count,
       button("Select all", () =>
@@ -294,7 +319,7 @@ function renderTagList() {
       button("Delete", () => deleteTag(tag), "secondary")
     );
     tagList.appendChild(row);
-  }
+  });
 }
 
 function createCard(key) {
@@ -365,8 +390,13 @@ function renderCards() {
     }
   }
 
-  // Add new cards, update the rest, and keep them in upload order.
-  state.images.forEach((image, index) => {
+  // Add new cards, update the rest, and put them in order: grouped by tag
+  // when the frame uses that order, otherwise newest first.
+  let ordered = state.images;
+  if (state.order === "tags" && state.tagOrder.length === state.images.length) {
+    ordered = state.tagOrder.map(key => findImage(key)).filter(Boolean);
+  }
+  ordered.forEach((image, index) => {
     let parts = cards.get(image.key);
     if (!parts) {
       parts = createCard(image.key);
@@ -434,12 +464,13 @@ unselectAllBtn.addEventListener("click", () => {
   postAction({ action: "selectAll", selected: false }, "Could not unselect all.");
 });
 
-shuffleToggle.addEventListener("change", () =>
-  postAction(
-    { action: "shuffle", enabled: shuffleToggle.checked },
-    "Could not change shuffle."
-  )
-);
+orderSelect.addEventListener("change", async () => {
+  const ok = await postAction(
+    { action: "setOrder", order: orderSelect.value },
+    "Could not change the order."
+  );
+  if (!ok) orderSelect.value = state.order;
+});
 
 reshuffleBtn.addEventListener("click", () =>
   postAction({ action: "reshuffle" }, "Could not reshuffle.")

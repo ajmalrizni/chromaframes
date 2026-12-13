@@ -7,10 +7,11 @@
 //
 // Files in the bucket:
 //   gallery.json  - every image, newest first, with its selected flag and tags,
-//                   plus the tag list and the shuffle setting. The upload order
-//                   here is never changed.
+//                   plus the tag list and the frame order setting. The upload
+//                   order here is never changed.
 //   manifest.txt  - what the frame downloads. Rebuilt from gallery.json after
-//                   every change: selected images only, in upload order or shuffled.
+//                   every change: selected images only, in upload order,
+//                   shuffled, or grouped by tag.
 //
 // The first time it runs, gallery.json is created from the existing
 // manifest.txt, with every image selected.
@@ -81,11 +82,25 @@ function shuffled(list) {
 // ----------------------------
 // gallery.json looks like:
 // {
-//   "shuffle": false,
+//   "order": "upload",   // "upload", "shuffle" or "tags"
+//   "shuffle": false,    // same as order === "shuffle"; kept for older pages
 //   "tags": [{ "id": "…", "name": "Holidays" }],
 //   "images": [{ "key": "uploads/abc.bmp", "selected": true, "uploadedAt": "...", "tags": ["…"] }],
 //   "shuffleOrder": ["uploads/abc.bmp", ...]   // only used while shuffle is on
 // }
+
+const ORDERS = ["upload", "shuffle", "tags"];
+
+// Fills in anything older versions of gallery.json didn't have.
+function fillDefaults(state) {
+  state.images ??= [];
+  state.shuffleOrder ??= [];
+  state.tags ??= [];
+  for (const img of state.images) img.tags ??= [];
+  if (!ORDERS.includes(state.order)) state.order = state.shuffle ? "shuffle" : "upload";
+  state.shuffle = state.order === "shuffle";
+  return state;
+}
 
 async function loadState() {
   const [galleryObj, manifestObj] = await Promise.all([
@@ -96,9 +111,7 @@ async function loadState() {
   const state = galleryObj
     ? JSON.parse(galleryObj.text)
     : { shuffle: false, images: [], shuffleOrder: [] };
-  state.shuffle = Boolean(state.shuffle);
-  state.images ??= [];
-  state.shuffleOrder ??= [];
+  fillDefaults(state);
 
   // Anything in manifest.txt that gallery.json doesn't know about is added as a
   // selected image at the top. On the first run this imports the whole existing
@@ -111,9 +124,6 @@ async function loadState() {
       ...state.images
     ];
   }
-
-  // Galleries saved before tags existed have none.
-  state.tags ??= [];
   for (const img of state.images) img.tags ??= [];
 
   return { state, etag: galleryObj?.etag ?? null };
@@ -121,6 +131,7 @@ async function loadState() {
 
 // Keeps shuffleOrder in step with images. New images go in at a random spot.
 function normalize(state) {
+  state.shuffle = state.order === "shuffle";
   if (!state.shuffle) {
     state.shuffleOrder = [];
     return;
@@ -138,14 +149,62 @@ function normalize(state) {
   state.shuffleOrder = order;
 }
 
+// Every image key, grouped by tag in the order the tags are listed.
+//
+// Each image is placed by its tags' positions in the tag list (sorted, e.g.
+// [0, 2]). Images are grouped by their first tag. Within a group, images with
+// only that tag come first, and images that also have later tags come after,
+// with the ones sharing the very next tag last, so they sit right before
+// that tag's group. Untagged images go at the end. Ties keep upload order.
+//
+// Example with tags [red, blue]: 1 = red, 2 = blue, 3 = red + blue -> 1, 3, 2.
+function tagOrder(state) {
+  const position = new Map(state.tags.map((tag, i) => [tag.id, i]));
+  const placed = state.images.map((img, uploadIndex) => ({
+    key: img.key,
+    uploadIndex,
+    tags: [...new Set(img.tags)]
+      .filter(id => position.has(id))
+      .map(id => position.get(id))
+      .sort((a, b) => a - b)
+  }));
+
+  const compare = (a, b) => {
+    if (a.tags.length === 0 || b.tags.length === 0) {
+      // untagged last
+      if (a.tags.length !== b.tags.length) return a.tags.length === 0 ? 1 : -1;
+      return a.uploadIndex - b.uploadIndex;
+    }
+    if (a.tags[0] !== b.tags[0]) return a.tags[0] - b.tags[0];
+    // Same first tag: compare the rest. No other tags first, then the rest
+    // in reverse, so those closest to the next tag come last.
+    const restA = a.tags.slice(1);
+    const restB = b.tags.slice(1);
+    if (restA.length === 0 || restB.length === 0) {
+      if (restA.length !== restB.length) return restA.length === 0 ? -1 : 1;
+      return a.uploadIndex - b.uploadIndex;
+    }
+    for (let i = 0; i < Math.min(restA.length, restB.length); i++) {
+      if (restA[i] !== restB[i]) return restB[i] - restA[i];
+    }
+    if (restA.length !== restB.length) return restB.length - restA.length;
+    return a.uploadIndex - b.uploadIndex;
+  };
+
+  return placed.sort(compare).map(p => p.key);
+}
+
+function frameOrder(state) {
+  if (state.order === "shuffle") return state.shuffleOrder;
+  if (state.order === "tags") return tagOrder(state);
+  return state.images.map(img => img.key);
+}
+
 function buildManifest(state) {
   const selected = new Set(
     state.images.filter(img => img.selected).map(img => img.key)
   );
-  const order = state.shuffle
-    ? state.shuffleOrder
-    : state.images.map(img => img.key);
-  return order.filter(key => selected.has(key)).join("\n");
+  return frameOrder(state).filter(key => selected.has(key)).join("\n");
 }
 
 // Writes gallery.json, but only if nobody else changed it since we read it.
@@ -180,7 +239,7 @@ async function writeManifest(state, etag) {
 
     const latest = await readObject(GALLERY_KEY);
     if (!latest || latest.etag === etag) return;
-    state = JSON.parse(latest.text);
+    state = fillDefaults(JSON.parse(latest.text));
     etag = latest.etag;
   }
 }
@@ -291,8 +350,16 @@ function parseBody(event) {
 }
 
 // What the gallery page gets back.
+// tagOrder is every image key grouped by tag, for showing the gallery in
+// that order.
 function publicState(state) {
-  return { shuffle: state.shuffle, tags: state.tags, images: state.images };
+  return {
+    order: state.order,
+    shuffle: state.order === "shuffle",
+    tags: state.tags,
+    images: state.images,
+    tagOrder: tagOrder(state)
+  };
 }
 
 async function handleHttp(event) {
@@ -312,8 +379,10 @@ async function handleHttp(event) {
 
     // { action: "select", key, selected }
     // { action: "selectAll", selected, tagId? }  - every image, or every image with the tag
-    // { action: "shuffle", enabled }
+    // { action: "setOrder", order }             - "upload", "shuffle" or "tags"
+    // { action: "shuffle", enabled }            - older pages: same as setOrder shuffle/upload
     // { action: "reshuffle" }
+    // { action: "moveTag", tagId, offset }      - -1 moves the tag up the list, 1 down
     // { action: "createTag", name }
     // { action: "renameTag", tagId, name }
     // { action: "deleteTag", tagId }
@@ -356,14 +425,28 @@ async function handleHttp(event) {
             if (body.tagged) img.tags.push(body.tagId);
             break;
           }
-          case "shuffle":
-            if (body.enabled && !s.shuffle) {
+          case "setOrder":
+          case "shuffle": {
+            const order = body.action === "shuffle"
+              ? (body.enabled ? "shuffle" : "upload")
+              : body.order;
+            if (!ORDERS.includes(order)) throw new HttpError(400, "Unknown order");
+            if (order === "shuffle" && s.order !== "shuffle") {
               s.shuffleOrder = shuffled(s.images.map(img => img.key));
             }
-            s.shuffle = Boolean(body.enabled);
+            s.order = order;
             break;
+          }
+          case "moveTag": {
+            const from = s.tags.indexOf(findTag(s, body.tagId));
+            const to = from + Math.sign(Number(body.offset) || 0);
+            if (to < 0 || to >= s.tags.length || to === from) break;
+            const [tag] = s.tags.splice(from, 1);
+            s.tags.splice(to, 0, tag);
+            break;
+          }
           case "reshuffle":
-            if (!s.shuffle) throw new HttpError(400, "Shuffle is off");
+            if (s.order !== "shuffle") throw new HttpError(400, "Shuffle is off");
             s.shuffleOrder = shuffled(s.images.map(img => img.key));
             break;
           default:
