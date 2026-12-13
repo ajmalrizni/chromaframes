@@ -1,6 +1,12 @@
 import Cropper from "https://unpkg.com/cropperjs@1.6.2/dist/cropper.esm.js";
 
-import { renderDevicePixels, OUTPUT_WIDTH, OUTPUT_HEIGHT } from "./epd-render.js";
+import {
+  renderDevicePixels,
+  getProcessingPreset,
+  getProcessingPresetOptions,
+  OUTPUT_WIDTH,
+  OUTPUT_HEIGHT
+} from "./epd-render.js";
 
 import { authFetch, AuthError } from "./auth.js";
 
@@ -20,7 +26,7 @@ const adjustmentControls = document.getElementById("adjustmentControls");
 
 const progressText = document.getElementById("progressText");
 
-const config = {
+const DEFAULT_CONFIG = {
   "palette": "aitjcizeSpectra6Palette",
   "imageAdjustmentOptions": {
     "toneMapping": {
@@ -32,6 +38,9 @@ const config = {
       "highlightCompress": 0,
       "midpoint": 0.5
     },
+    "clarity": {
+      "amount": 0
+    },
     "dynamicRangeCompression": {
       "mode": "display",
       "strength": 0.85,
@@ -41,9 +50,13 @@ const config = {
   },
   "canvasDitherOptions": {
     "serpentine": true,
-    "errorDiffusionMatrix": "stucki"
+    "errorDiffusionMatrix": "stucki",
+    "colorMatching": "rgb",
+    "keepWhitesClean": false
   }
 };
+
+const config = structuredClone(DEFAULT_CONFIG);
 
 let cropper = null;
 let uploadedFiles = [];
@@ -60,74 +73,179 @@ function setNestedValue(source, path, value) {
 }
 
 function formatSliderValue(path, value) {
-  if (path.includes("Percentile")) return value.toFixed(3);
-  if (path.includes("exposure") || path.includes("saturation") || path.includes("contrast") || path.includes("strength") || path.includes("shadowBoost") || path.includes("highlightCompress") || path.includes("midpoint")) {
-    return value.toFixed(2);
-  }
-  return String(value);
+  return path.includes("Percentile") ? value.toFixed(3) : value.toFixed(2);
 }
 
-const sliderDefinitions = [
-  { path: "toneMapping.exposure", label: "Exposure", min: -2, max: 2, step: 0.01 },
-  { path: "toneMapping.saturation", label: "Saturation", min: -1, max: 1, step: 0.01 },
-  { path: "toneMapping.contrast", label: "Contrast", min: -1, max: 1, step: 0.01 },
-  { path: "toneMapping.strength", label: "Tone Strength", min: 0, max: 1, step: 0.01 },
-  { path: "toneMapping.shadowBoost", label: "Shadow Boost", min: 0, max: 1, step: 0.01 },
-  { path: "toneMapping.highlightCompress", label: "Highlight Compress", min: -2, max: 2, step: 0.01 },
-  { path: "toneMapping.midpoint", label: "Midpoint", min: 0, max: 1, step: 0.01 },
+// ----------------------------
+// Presets
+// ----------------------------
+// Copies one of epdoptimize's presets into the controls. Every tone value is
+// filled in, so the sliders show exactly what the preset does and can be
+// tweaked from there.
+function applyPreset(name) {
+  if (name === "default") {
+    const fresh = structuredClone(DEFAULT_CONFIG);
+    config.imageAdjustmentOptions = fresh.imageAdjustmentOptions;
+    config.canvasDitherOptions = fresh.canvasDitherOptions;
+    return;
+  }
+
+  const preset = getProcessingPreset(name);
+  if (!preset) return;
+  const tone = preset.toneMapping ?? {};
+  const range = preset.dynamicRangeCompression ?? { mode: "off" };
+  const scurveOnly = tone.mode === "scurve";
+  const contrastOnly = tone.mode === "contrast";
+  const current = config.imageAdjustmentOptions;
+
+  config.imageAdjustmentOptions = {
+    toneMapping: {
+      exposure: tone.exposure ?? 0,
+      saturation: tone.saturation ?? 0,
+      // A preset uses either plain contrast or an S-curve. Zeroing the other
+      // one gives the same result without needing a tone "mode".
+      contrast: scurveOnly ? 0 : tone.contrast ?? 0,
+      strength: contrastOnly ? 0 : tone.strength ?? (scurveOnly ? 0.9 : 0),
+      shadowBoost: tone.shadowBoost ?? 0,
+      highlightCompress: tone.highlightCompress ?? -1.5,
+      midpoint: tone.midpoint ?? 0.5
+    },
+    clarity: { amount: 0 },
+    dynamicRangeCompression: {
+      mode: range.mode ?? "display",
+      strength: range.strength ?? 1,
+      lowPercentile: range.lowPercentile ?? current.dynamicRangeCompression.lowPercentile,
+      highPercentile: range.highPercentile ?? current.dynamicRangeCompression.highPercentile
+    },
+    ...(preset.paperNormalization ? { paperNormalization: structuredClone(preset.paperNormalization) } : {})
+  };
+  config.canvasDitherOptions = {
+    ...config.canvasDitherOptions,
+    errorDiffusionMatrix: preset.errorDiffusionMatrix ?? config.canvasDitherOptions.errorDiffusionMatrix,
+    colorMatching: preset.colorMatching ?? "rgb"
+  };
+}
+
+// ----------------------------
+// Adjustment controls
+// ----------------------------
+// path is inside config. type: "range" (default), "select" or "checkbox".
+// visibleWhen(rangeMode): only shown when it returns true.
+const DITHER_PATTERNS = [
+  { value: "stucki", label: "Stucki (smooth)" },
+  { value: "floydSteinberg", label: "Floyd–Steinberg (sharp)" },
+  { value: "atkinson", label: "Atkinson (high contrast)" },
+  { value: "jarvis", label: "Jarvis (smoothest)" },
+  { value: "sierra3", label: "Sierra" },
+  { value: "sierra2", label: "Sierra Lite" },
+  { value: "burkes", label: "Burkes" },
+];
+
+const controlDefinitions = [
   {
-    path: "dynamicRangeCompression.mode",
+    path: "preset",
+    label: "Preset",
+    type: "select",
+    options: () => [
+      { value: "custom", label: "Custom" },
+      { value: "default", label: "Site default" },
+      ...getProcessingPresetOptions().map(p => ({ value: p.value, label: p.title }))
+    ],
+    hint: "Sets all the controls at once. You can fine-tune them afterwards.",
+  },
+  {
+    path: "canvasDitherOptions.errorDiffusionMatrix",
+    label: "Dither Pattern",
+    type: "select",
+    options: () => DITHER_PATTERNS,
+    hint: "How the dots are spread to mix the 6 inks. Zoom into the preview to compare.",
+  },
+  { path: "imageAdjustmentOptions.toneMapping.exposure", label: "Exposure", min: -2, max: 2, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.saturation", label: "Saturation", min: -1, max: 1, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.contrast", label: "Contrast", min: -1, max: 1, step: 0.01 },
+  { path: "imageAdjustmentOptions.clarity.amount", label: "Clarity", min: -1, max: 1, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.strength", label: "Tone Strength", min: 0, max: 1, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.shadowBoost", label: "Shadow Boost", min: 0, max: 1, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.highlightCompress", label: "Highlight Compress", min: -2, max: 2, step: 0.01 },
+  { path: "imageAdjustmentOptions.toneMapping.midpoint", label: "Midpoint", min: 0, max: 1, step: 0.01 },
+  {
+    path: "imageAdjustmentOptions.dynamicRangeCompression.mode",
     label: "Range Mode",
     type: "select",
-    options: [
+    options: () => [
       { value: "off", label: "Off" },
       { value: "display", label: "Display" },
       { value: "auto", label: "Auto (per image)" },
     ],
     hint: "Display treats every image the same. Auto fits each image's own darkest and brightest tones, set by the percentile sliders.",
   },
-  // visibleWhen: shown only for the matching Range Mode.
-  { path: "dynamicRangeCompression.strength", label: "Range Strength", min: 0, max: 1, step: 0.01,
+  { path: "imageAdjustmentOptions.dynamicRangeCompression.strength", label: "Range Strength", min: 0, max: 1, step: 0.01,
     visibleWhen: mode => mode !== "off" },
   // epdoptimize only uses the percentiles in "auto" mode.
-  { path: "dynamicRangeCompression.lowPercentile", label: "Low Percentile", min: 0, max: 0.1, step: 0.001,
+  { path: "imageAdjustmentOptions.dynamicRangeCompression.lowPercentile", label: "Low Percentile", min: 0, max: 0.1, step: 0.001,
     visibleWhen: mode => mode === "auto" },
-  { path: "dynamicRangeCompression.highPercentile", label: "High Percentile", min: 0.9, max: 1, step: 0.001,
+  { path: "imageAdjustmentOptions.dynamicRangeCompression.highPercentile", label: "High Percentile", min: 0.9, max: 1, step: 0.001,
     visibleWhen: mode => mode === "auto" },
+  {
+    path: "canvasDitherOptions.keepWhitesClean",
+    label: "Keep whites clean",
+    type: "checkbox",
+    hint: "Turns near-white areas (backgrounds, paper, bright sky) into solid panel white instead of speckled dots.",
+  },
 ];
 
-const controlCards = [];
+// { definition, card, sync } for every control. sync() redraws it from config.
+const controls = [];
+let presetValue = "default";
 
-// Hides the sliders that do nothing in the current Range Mode.
+function controlId(definition) {
+  return `control-${definition.path}`;
+}
+
+function readControl(definition) {
+  return definition.path === "preset" ? presetValue : getNestedValue(config, definition.path);
+}
+
+// Hides the controls that do nothing in the current Range Mode.
 function updateControlVisibility() {
   const mode = config.imageAdjustmentOptions.dynamicRangeCompression.mode;
-  for (const { definition, card } of controlCards) {
+  for (const { definition, card } of controls) {
     card.hidden = definition.visibleWhen ? !definition.visibleWhen(mode) : false;
   }
 }
 
-function createSelectCard(definition, card) {
-  const value = getNestedValue(config.imageAdjustmentOptions, definition.path);
-  const id = `select-${definition.path}`;
+function syncControls() {
+  for (const control of controls) control.sync();
+  updateControlVisibility();
+}
 
+function onControlChanged(definition, value) {
+  if (definition.path === "preset") {
+    if (value === "custom") return;
+    applyPreset(value);
+    presetValue = value;
+  } else {
+    setNestedValue(config, definition.path, value);
+    presetValue = "custom";
+  }
+  syncControls();
+  requestPreview();
+}
+
+function addLabelAndHint(card, definition, input) {
   const label = document.createElement("label");
   label.className = "slider-label";
-  label.htmlFor = id;
+  label.htmlFor = input.id;
   label.textContent = definition.label;
 
-  const select = document.createElement("select");
-  select.id = id;
-  select.className = "control-select";
-  for (const option of definition.options) {
-    select.add(new Option(option.label, option.value, false, option.value === value));
+  if (definition.type === "checkbox") {
+    label.prepend(input, " ");
+    label.classList.add("control-checkbox");
+    card.append(label);
+  } else {
+    card.append(label, input);
   }
-  select.addEventListener("change", () => {
-    setNestedValue(config.imageAdjustmentOptions, definition.path, select.value);
-    updateControlVisibility();
-    requestPreview();
-  });
 
-  card.append(label, select);
   if (definition.hint) {
     const hint = document.createElement("p");
     hint.className = "control-hint";
@@ -136,45 +254,73 @@ function createSelectCard(definition, card) {
   }
 }
 
+function createSelect(definition, card) {
+  const select = document.createElement("select");
+  select.id = controlId(definition);
+  select.className = "control-select";
+  for (const option of definition.options()) {
+    select.add(new Option(option.label, option.value));
+  }
+  select.addEventListener("change", () => onControlChanged(definition, select.value));
+  addLabelAndHint(card, definition, select);
+  return () => { select.value = readControl(definition); };
+}
+
+function createCheckbox(definition, card) {
+  const checkbox = document.createElement("input");
+  checkbox.type = "checkbox";
+  checkbox.id = controlId(definition);
+  checkbox.addEventListener("change", () => onControlChanged(definition, checkbox.checked));
+  addLabelAndHint(card, definition, checkbox);
+  return () => { checkbox.checked = Boolean(readControl(definition)); };
+}
+
+function createSlider(definition, card) {
+  const header = document.createElement("div");
+  header.className = "slider-header";
+
+  const input = document.createElement("input");
+  input.type = "range";
+  input.id = controlId(definition);
+  input.min = definition.min;
+  input.max = definition.max;
+  input.step = definition.step;
+
+  const label = document.createElement("label");
+  label.className = "slider-label";
+  label.htmlFor = input.id;
+  label.textContent = definition.label;
+
+  const valueLabel = document.createElement("span");
+  valueLabel.className = "slider-value";
+
+  header.append(label, valueLabel);
+  card.append(header, input);
+
+  input.addEventListener("input", () => onControlChanged(definition, Number(input.value)));
+  return () => {
+    const value = readControl(definition);
+    input.value = value;
+    valueLabel.textContent = formatSliderValue(definition.path, value);
+  };
+}
+
 function createAdjustmentControls() {
   if (!adjustmentControls) return;
 
   adjustmentControls.innerHTML = "";
-  controlCards.length = 0;
+  controls.length = 0;
 
-  sliderDefinitions.forEach((definition) => {
+  for (const definition of controlDefinitions) {
     const card = document.createElement("div");
     card.className = "slider-card";
-    controlCards.push({ definition, card });
     adjustmentControls.appendChild(card);
 
-    if (definition.type === "select") {
-      createSelectCard(definition, card);
-      return;
-    }
+    const create = { select: createSelect, checkbox: createCheckbox }[definition.type] ?? createSlider;
+    controls.push({ definition, card, sync: create(definition, card) });
+  }
 
-    const value = getNestedValue(config.imageAdjustmentOptions, definition.path);
-
-    card.innerHTML = `
-      <div class="slider-header">
-        <label class="slider-label" for="slider-${definition.path}">${definition.label}</label>
-        <span id="value-${definition.path}" class="slider-value">${formatSliderValue(definition.path, value)}</span>
-      </div>
-      <input id="slider-${definition.path}" type="range" min="${definition.min}" max="${definition.max}" step="${definition.step}" value="${value}" />
-    `;
-
-    const input = card.querySelector("input");
-    const valueLabel = card.querySelector(".slider-value");
-
-    input.addEventListener("input", (event) => {
-      const nextValue = Number(event.target.value);
-      setNestedValue(config.imageAdjustmentOptions, definition.path, nextValue);
-      valueLabel.textContent = formatSliderValue(definition.path, nextValue);
-      requestPreview();
-    });
-  });
-
-  updateControlVisibility();
+  syncControls();
 }
 
 // ----------------------------

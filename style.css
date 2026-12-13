@@ -175,6 +175,13 @@ button {
   font: inherit;
 }
 
+.control-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  cursor: pointer;
+}
+
 .control-hint {
   margin: 0.4rem 0 0;
   font-size: 0.8rem;
