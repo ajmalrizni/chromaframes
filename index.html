@@ -40,7 +40,10 @@
 
         <div class="preview-card device-preview-card">
           <h3>Live Device Preview</h3>
-          <canvas id="deviceCanvas" width="1200" height="1600"></canvas>
+          <div id="deviceZoom" class="device-zoom">
+            <canvas id="deviceCanvas" width="1200" height="1600"></canvas>
+          </div>
+          <p id="previewStatus" class="preview-status" aria-live="polite"></p>
         </div>
       </div>
     </div>
@@ -54,10 +57,6 @@
       <p class="controls-note">Adjust the live preview before uploading.</p>
       <div id="adjustmentControls" class="slider-grid"></div>
     </section>
-
-    <!-- dithering is now done automatically when uploading -->
-
-    <canvas id="outputCanvas" width="1200" height="1600"></canvas>
 
     <button id="uploadBtn">Upload To Frame</button>
 

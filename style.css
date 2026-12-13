@@ -68,18 +68,35 @@ header.banner img {
   margin: 0 auto; /* centre within header */
 }
 
-/* Keep the intermediate dither canvas hidden, but show the live device preview */
-#outputCanvas {
-  display: none;
+/* Live device preview. Hovering zooms in (see main.js). */
+.device-zoom {
+  width: 100%;
+  max-width: 300px;
+  aspect-ratio: 3 / 4;
+  margin: 0 auto;
+  overflow: hidden;
+  border: 1px solid #ccc;
+  cursor: zoom-in;
 }
 
 #deviceCanvas {
   display: block;
   width: 100%;
-  max-width: 300px;
-  aspect-ratio: 3 / 4;
-  height: auto;
-  margin: 0 auto;
+  height: 100%;
+  margin: 0;
+  border: none;
+}
+
+/* show the individual dithered pixels crisply when zoomed */
+.device-zoom.is-zoomed #deviceCanvas {
+  image-rendering: pixelated;
+}
+
+.preview-status {
+  min-height: 1.2em;
+  margin: 0.4rem 0 0;
+  font-size: 0.85rem;
+  color: #666;
 }
 
 button {
@@ -144,6 +161,24 @@ button {
 .slider-value {
   font-size: 0.9rem;
   color: #007acc;
+}
+
+.slider-card[hidden] {
+  display: none;
+}
+
+.control-select {
+  display: block;
+  width: 100%;
+  margin-top: 0.35rem;
+  padding: 0.35rem 0.5rem;
+  font: inherit;
+}
+
+.control-hint {
+  margin: 0.4rem 0 0;
+  font-size: 0.8rem;
+  color: #666;
 }
 
 .slider-card input[type="range"] {

@@ -1,18 +1,14 @@
 import Cropper from "https://unpkg.com/cropperjs@1.6.2/dist/cropper.esm.js";
 
-import {
-  ditherImage,
-  getDeviceColors,
-  replaceColors,
-  aitjcizeSpectra6Palette,
-} from "https://cdn.jsdelivr.net/npm/epdoptimize/+esm";
+import { renderDevicePixels, OUTPUT_WIDTH, OUTPUT_HEIGHT } from "./epd-render.js";
 
 import { authFetch, AuthError } from "./auth.js";
 
 const fileInput = document.getElementById("fileInput");
 const imageToCrop = document.getElementById("imageToCrop");
-const outputCanvas = document.getElementById("outputCanvas");
 const deviceCanvas = document.getElementById("deviceCanvas");
+const deviceZoom = document.getElementById("deviceZoom");
+const previewStatus = document.getElementById("previewStatus");
 const uploadBtn = document.getElementById("uploadBtn");
 
 const downloadBtn = document.getElementById("downloadBtn");
@@ -50,15 +46,7 @@ const config = {
 };
 
 let cropper = null;
-let previewTimer = null;
 let uploadedFiles = [];
-
-function schedulePreviewRefresh() {
-  if (previewTimer) clearTimeout(previewTimer);
-  previewTimer = setTimeout(() => {
-    void prepareDeviceCanvas();
-  }, 150);
-}
 
 function getNestedValue(source, path) {
   return path.split(".").reduce((value, key) => value?.[key], source);
@@ -87,19 +75,83 @@ const sliderDefinitions = [
   { path: "toneMapping.shadowBoost", label: "Shadow Boost", min: 0, max: 1, step: 0.01 },
   { path: "toneMapping.highlightCompress", label: "Highlight Compress", min: -2, max: 2, step: 0.01 },
   { path: "toneMapping.midpoint", label: "Midpoint", min: 0, max: 1, step: 0.01 },
-  { path: "dynamicRangeCompression.strength", label: "Range Strength", min: 0, max: 1, step: 0.01 },
-  { path: "dynamicRangeCompression.lowPercentile", label: "Low Percentile", min: 0, max: 0.1, step: 0.001 },
-  { path: "dynamicRangeCompression.highPercentile", label: "High Percentile", min: 0.9, max: 1, step: 0.001 },
+  {
+    path: "dynamicRangeCompression.mode",
+    label: "Range Mode",
+    type: "select",
+    options: [
+      { value: "off", label: "Off" },
+      { value: "display", label: "Display" },
+      { value: "auto", label: "Auto (per image)" },
+    ],
+    hint: "Display treats every image the same. Auto fits each image's own darkest and brightest tones, set by the percentile sliders.",
+  },
+  // visibleWhen: shown only for the matching Range Mode.
+  { path: "dynamicRangeCompression.strength", label: "Range Strength", min: 0, max: 1, step: 0.01,
+    visibleWhen: mode => mode !== "off" },
+  // epdoptimize only uses the percentiles in "auto" mode.
+  { path: "dynamicRangeCompression.lowPercentile", label: "Low Percentile", min: 0, max: 0.1, step: 0.001,
+    visibleWhen: mode => mode === "auto" },
+  { path: "dynamicRangeCompression.highPercentile", label: "High Percentile", min: 0.9, max: 1, step: 0.001,
+    visibleWhen: mode => mode === "auto" },
 ];
+
+const controlCards = [];
+
+// Hides the sliders that do nothing in the current Range Mode.
+function updateControlVisibility() {
+  const mode = config.imageAdjustmentOptions.dynamicRangeCompression.mode;
+  for (const { definition, card } of controlCards) {
+    card.hidden = definition.visibleWhen ? !definition.visibleWhen(mode) : false;
+  }
+}
+
+function createSelectCard(definition, card) {
+  const value = getNestedValue(config.imageAdjustmentOptions, definition.path);
+  const id = `select-${definition.path}`;
+
+  const label = document.createElement("label");
+  label.className = "slider-label";
+  label.htmlFor = id;
+  label.textContent = definition.label;
+
+  const select = document.createElement("select");
+  select.id = id;
+  select.className = "control-select";
+  for (const option of definition.options) {
+    select.add(new Option(option.label, option.value, false, option.value === value));
+  }
+  select.addEventListener("change", () => {
+    setNestedValue(config.imageAdjustmentOptions, definition.path, select.value);
+    updateControlVisibility();
+    requestPreview();
+  });
+
+  card.append(label, select);
+  if (definition.hint) {
+    const hint = document.createElement("p");
+    hint.className = "control-hint";
+    hint.textContent = definition.hint;
+    card.append(hint);
+  }
+}
 
 function createAdjustmentControls() {
   if (!adjustmentControls) return;
 
   adjustmentControls.innerHTML = "";
+  controlCards.length = 0;
 
   sliderDefinitions.forEach((definition) => {
     const card = document.createElement("div");
     card.className = "slider-card";
+    controlCards.push({ definition, card });
+    adjustmentControls.appendChild(card);
+
+    if (definition.type === "select") {
+      createSelectCard(definition, card);
+      return;
+    }
 
     const value = getNestedValue(config.imageAdjustmentOptions, definition.path);
 
@@ -118,11 +170,11 @@ function createAdjustmentControls() {
       const nextValue = Number(event.target.value);
       setNestedValue(config.imageAdjustmentOptions, definition.path, nextValue);
       valueLabel.textContent = formatSliderValue(definition.path, nextValue);
-      schedulePreviewRefresh();
+      requestPreview();
     });
-
-    adjustmentControls.appendChild(card);
   });
+
+  updateControlVisibility();
 }
 
 // ----------------------------
@@ -179,141 +231,292 @@ imageToCrop.onload = () => {
     responsive: true,
     background: false,
     preview: ".img-preview",
-    ready: schedulePreviewRefresh,
-    cropend: schedulePreviewRefresh,
-    zoom: schedulePreviewRefresh,
+    // Fires when the cropper is ready and continuously while the crop moves.
+    crop: () => requestPreview({ cropChanged: true }),
   });
 };
 
 // ----------------------------
-// Generate 1200x1600 canvas internally when dithering
+// Live device preview
 // ----------------------------
-function getCropped1200x1600Canvas() {
-  if (!cropper) return null;
+// After every crop or slider change:
+//   1. A quick preview at half size (600x800) with faster range compression.
+//      While you keep dragging, renders for outdated settings are skipped.
+//   2. Once things settle, a sharp full-size (1200x1600) preview, exactly what
+//      gets uploaded. A newer change cancels a sharp render in progress.
+// Rendering happens in preview-worker.js so the page stays responsive.
 
-  return cropper.getCroppedCanvas({
-    width: 1200,
-    height: 1600,
-    imageSmoothingEnabled: true,
-    imageSmoothingQuality: "high"
+const QUICK_SCALE = 0.5;
+const FULL_PREVIEW_DELAY_MS = 350;
+
+class CancelledError extends Error {}
+
+function copyPixels({ width, height, data }) {
+  return { width, height, data: new Uint8ClampedArray(data) };
+}
+
+// Runs renders in a worker. If the worker can't start, renders on the page.
+class PreviewRenderer {
+  constructor() {
+    this.worker = null;
+    this.broken = typeof Worker === "undefined";
+    this.nextId = 1;
+    this.pending = new Map();
+  }
+
+  start() {
+    if (this.broken) return null;
+    if (this.worker) return this.worker;
+    try {
+      this.worker = new Worker(new URL("./preview-worker.js", import.meta.url), { type: "module" });
+    } catch (err) {
+      console.warn("Preview worker unavailable, rendering on the page instead.", err);
+      this.broken = true;
+      return null;
+    }
+    this.worker.addEventListener("message", ({ data }) => {
+      const job = this.pending.get(data.id);
+      if (!job) return;
+      this.pending.delete(data.id);
+      if (data.error) job.reject(new Error(data.error));
+      else job.resolve(data.pixels);
+    });
+    this.worker.addEventListener("error", (event) => {
+      // Usually means the worker couldn't load. Finish its jobs on the page.
+      console.warn("Preview worker failed, rendering on the page instead.", event.message);
+      this.broken = true;
+      const jobs = [...this.pending.values()];
+      this.pending.clear();
+      this.worker?.terminate();
+      this.worker = null;
+      for (const job of jobs) job.retry();
+    });
+    return this.worker;
+  }
+
+  // Abandons any render in progress (by restarting the worker).
+  cancel() {
+    if (this.pending.size === 0) return;
+    this.worker?.terminate();
+    this.worker = null;
+    for (const job of this.pending.values()) job.reject(new CancelledError());
+    this.pending.clear();
+  }
+
+  render(pixels, settings, fast) {
+    const onPage = () => renderDevicePixels(copyPixels(pixels), settings, fast);
+    const worker = this.start();
+    if (!worker) return onPage();
+
+    return new Promise((resolve, reject) => {
+      const id = this.nextId++;
+      const retry = () => onPage().then(resolve, reject);
+      this.pending.set(id, { resolve, reject, retry });
+      worker.postMessage({ id, pixels, settings, fast }); // copies the pixels
+    });
+  }
+}
+
+const quickRenderer = new PreviewRenderer();
+const fullRenderer = new PreviewRenderer();
+// Uploads and ZIP downloads use their own worker so preview changes never cancel them.
+const exportRenderer = new PreviewRenderer();
+
+function currentSettings() {
+  return structuredClone({
+    imageAdjustmentOptions: config.imageAdjustmentOptions,
+    canvasDitherOptions: config.canvasDitherOptions
   });
 }
 
-// ----------------------------
-// Prepare device canvas by cropping & dithering
-// ----------------------------
-async function prepareDeviceCanvas() {
-  const croppedCanvas = getCropped1200x1600Canvas();
-  if (!croppedCanvas) return false;
+// The cropped pixels only change when the crop does, not when a slider moves.
+let cropVersion = 0;
+const cropCache = { version: -1, quick: null, full: null };
 
-  const previewOptions = {
-    palette: aitjcizeSpectra6Palette,
-    ditheringType: "errorDiffusion",
-    errorDiffusionMatrix: config.canvasDitherOptions.errorDiffusionMatrix || "stucki",
-    serpentine: config.canvasDitherOptions.serpentine ?? true,
-    ...config.imageAdjustmentOptions,
+function getCropPixels(quick) {
+  if (!cropper) return null;
+  if (cropCache.version !== cropVersion) {
+    cropCache.version = cropVersion;
+    cropCache.quick = null;
+    cropCache.full = null;
+  }
+
+  const slot = quick ? "quick" : "full";
+  if (!cropCache[slot]) {
+    const scale = quick ? QUICK_SCALE : 1;
+    const width = Math.round(OUTPUT_WIDTH * scale);
+    const height = Math.round(OUTPUT_HEIGHT * scale);
+    const canvas = cropper.getCroppedCanvas({
+      width,
+      height,
+      imageSmoothingEnabled: true,
+      imageSmoothingQuality: "high"
+    });
+    if (!canvas || !canvas.width) return null;
+    const { data } = canvas.getContext("2d").getImageData(0, 0, width, height);
+    cropCache[slot] = { width, height, data };
+  }
+  return cropCache[slot];
+}
+
+let previewVersion = 0; // goes up on every crop or slider change
+let shown = { version: -1, full: false }; // what deviceCanvas shows now
+let quickRunning = false;
+let fullTimer = null;
+const quickCanvas = document.createElement("canvas");
+
+function setPreviewStatus(text) {
+  if (previewStatus) previewStatus.textContent = text;
+}
+
+function drawPreview(pixels, version, full) {
+  if (version < shown.version) return;
+
+  const ctx = deviceCanvas.getContext("2d");
+  const imageData = new ImageData(pixels.data, pixels.width, pixels.height);
+  if (pixels.width === deviceCanvas.width && pixels.height === deviceCanvas.height) {
+    ctx.putImageData(imageData, 0, 0);
+  } else {
+    quickCanvas.width = pixels.width;
+    quickCanvas.height = pixels.height;
+    quickCanvas.getContext("2d").putImageData(imageData, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(quickCanvas, 0, 0, deviceCanvas.width, deviceCanvas.height);
+  }
+
+  shown = { version, full };
+  setPreviewStatus(full ? "Full quality · hover to zoom" : "Quick preview · sharpening…");
+}
+
+function requestPreview({ cropChanged = false } = {}) {
+  if (!cropper) return;
+  if (cropChanged) cropVersion++;
+  previewVersion++;
+
+  clearTimeout(fullTimer);
+  fullRenderer.cancel(); // its settings are out of date now
+  setPreviewStatus("Updating…");
+  void runQuickPreviews();
+}
+
+// Keeps rendering quick previews until one matches the latest settings.
+async function runQuickPreviews() {
+  if (quickRunning) return; // the running loop will pick up the new settings
+  quickRunning = true;
+  try {
+    while (shown.version !== previewVersion) {
+      const version = previewVersion;
+      const pixels = getCropPixels(true);
+      if (!pixels) return;
+      const result = await quickRenderer.render(pixels, currentSettings(), true);
+      drawPreview(result, version, false);
+    }
+  } catch (err) {
+    console.error(err);
+    setPreviewStatus("Preview failed");
+    return;
+  } finally {
+    quickRunning = false;
+  }
+
+  if (!shown.full) {
+    fullTimer = setTimeout(() => {
+      renderFullPreview().catch(err => {
+        if (!(err instanceof CancelledError)) console.error(err);
+      });
+    }, FULL_PREVIEW_DELAY_MS);
+  }
+}
+
+async function renderFullPreview() {
+  const version = previewVersion;
+  if (shown.version === version && shown.full) return;
+  const pixels = getCropPixels(false);
+  if (!pixels) return;
+  const result = await fullRenderer.render(pixels, currentSettings(), false);
+  if (version === previewVersion) drawPreview(result, version, true);
+}
+
+// Full-quality pixels for the current crop and settings, for uploading.
+// Reuses the sharp preview when it's already up to date.
+async function getFullQualityPixels() {
+  if (!cropper) return null;
+  if (shown.full && shown.version === previewVersion) {
+    return deviceCanvas.getContext("2d").getImageData(0, 0, deviceCanvas.width, deviceCanvas.height);
+  }
+  const pixels = getCropPixels(false);
+  if (!pixels) return null;
+  return exportRenderer.render(pixels, currentSettings(), false);
+}
+
+// ----------------------------
+// Hover to zoom the device preview
+// ----------------------------
+// Zooms so one preview pixel is one screen pixel, centred on the mouse.
+if (deviceZoom) {
+  const zoomTo = (event) => {
+    if (event.pointerType && event.pointerType !== "mouse") return;
+    const rect = deviceZoom.getBoundingClientRect();
+    const scale = Math.max(2, deviceCanvas.width / rect.width);
+    const x = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+    const y = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    deviceCanvas.style.transformOrigin = `${x * 100}% ${y * 100}%`;
+    deviceCanvas.style.transform = `scale(${scale})`;
+    deviceZoom.classList.add("is-zoomed");
   };
-
-  await ditherImage(croppedCanvas, outputCanvas, previewOptions);
-
-  replaceColors(outputCanvas, deviceCanvas, aitjcizeSpectra6Palette);
-
-    /*replaceColors(outputCanvas, deviceCanvas, {
-    originalColors: aitjcizeSpectra6Palette,//palette: myPalette
-    replaceColors: deviceColors
-  });*/
-
-  return true;
+  deviceZoom.addEventListener("pointerenter", zoomTo);
+  deviceZoom.addEventListener("pointermove", zoomTo);
+  deviceZoom.addEventListener("pointerleave", () => {
+    deviceCanvas.style.transform = "";
+    deviceZoom.classList.remove("is-zoomed");
+  });
 }
 
 // ----------------------------
 // Batch processing helper
 // ----------------------------
 async function processImageFile(file, cropTemplate) {
-  return new Promise((resolve, reject) => {
-
+  const img = await new Promise((resolve, reject) => {
     const reader = new FileReader();
-
     reader.onload = e => {
-
-      const img = new Image();
-
-      img.onload = async () => {
-
-        const cropCanvas =
-          document.createElement("canvas");
-
-        cropCanvas.width = 1200;
-        cropCanvas.height = 1600;
-
-        const cropCtx =
-          cropCanvas.getContext("2d");
-
-        cropCtx.drawImage(
-          img,
-          cropTemplate.x,
-          cropTemplate.y,
-          cropTemplate.width,
-          cropTemplate.height,
-          0,
-          0,
-          1200,
-          1600
-        );
-
-        const ditherCanvas =
-          document.createElement("canvas");
-
-        ditherCanvas.width = 1200;
-        ditherCanvas.height = 1600;
-
-        await ditherImage(
-          cropCanvas,
-          ditherCanvas,
-          {
-            palette: aitjcizeSpectra6Palette,
-            ditheringType: "errorDiffusion",
-            errorDiffusionMatrix:
-              config.canvasDitherOptions.errorDiffusionMatrix,
-            serpentine:
-              config.canvasDitherOptions.serpentine ?? true,
-            ...config.imageAdjustmentOptions
-          }
-        );
-
-        const deviceCanvas =
-          document.createElement("canvas");
-
-        deviceCanvas.width = 1200;
-        deviceCanvas.height = 1600;
-
-        replaceColors(
-          ditherCanvas,
-          deviceCanvas,
-          aitjcizeSpectra6Palette
-        );
-
-        resolve(deviceCanvas);
-      };
-
-      img.onerror = reject;
-      img.src = e.target.result;
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = reject;
+      image.src = e.target.result;
     };
-
     reader.onerror = reject;
     reader.readAsDataURL(file);
   });
+
+  const cropCanvas = document.createElement("canvas");
+  cropCanvas.width = OUTPUT_WIDTH;
+  cropCanvas.height = OUTPUT_HEIGHT;
+  const cropCtx = cropCanvas.getContext("2d");
+  cropCtx.drawImage(
+    img,
+    cropTemplate.x,
+    cropTemplate.y,
+    cropTemplate.width,
+    cropTemplate.height,
+    0,
+    0,
+    OUTPUT_WIDTH,
+    OUTPUT_HEIGHT
+  );
+
+  const { data } = cropCtx.getImageData(0, 0, OUTPUT_WIDTH, OUTPUT_HEIGHT);
+  return exportRenderer.render(
+    { width: OUTPUT_WIDTH, height: OUTPUT_HEIGHT, data },
+    currentSettings(),
+    false
+  );
 }
 
 // ----------------------------
 // BMP Export
 // ----------------------------
-function canvasToBMP(canvas) {
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  const { width, height } = canvas;
-  const imageData = ctx.getImageData(0, 0, width, height);
-  const data = imageData.data;
-
+// pixels: { width, height, data } (RGBA)
+function pixelsToBMP({ width, height, data }) {
   const rowSize = Math.ceil((24 * width) / 32) * 4;
   const pixelDataSize = rowSize * height;
   const fileSize = 54 + pixelDataSize;
@@ -392,9 +595,10 @@ uploadBtn.addEventListener("click", async () => {
   uploadBtn.textContent = "Uploading...";
 
   try {
-    await prepareDeviceCanvas();
+    const pixels = await getFullQualityPixels();
+    if (!pixels) throw new Error("Nothing to upload yet");
 
-    const bmpBlob = canvasToBMP(deviceCanvas);
+    const bmpBlob = pixelsToBMP(pixels);
 
     const UPLOAD_ENDPOINT =
       "https://dakkqppdipyhvam5k7hzyowupi0huiow.lambda-url.eu-north-1.on.aws/";
@@ -444,12 +648,12 @@ downloadBtn.addEventListener("click", async () => {
     for (let i = 0; i < uploadedFiles.length; i++) {
       const file = uploadedFiles[i];
 
-      const processedCanvas = await processImageFile(
+      const processedPixels = await processImageFile(
         file,
         cropTemplate
       );
 
-      const bmpBlob = canvasToBMP(processedCanvas);
+      const bmpBlob = pixelsToBMP(processedPixels);
 
       const filename = file.name.replace(/\.[^/.]+$/, "");
       zip.file(`${filename}.bmp`, bmpBlob);
